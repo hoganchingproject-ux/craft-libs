@@ -34,6 +34,8 @@ mod log;
 mod cache;
 mod cmyk_group;
 mod cmyk_inverse;
+mod content_key;
+pub use content_key::page_content_key;
 mod context;
 mod convert;
 mod device;

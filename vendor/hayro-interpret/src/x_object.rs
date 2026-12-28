@@ -739,6 +739,22 @@ impl<'a> ImageXObject<'a> {
         )
     }
 
+    /// Craft patch: a key for the decoded image while its file is held, unless something the key
+    /// can't tell changes it. As in `decode_key`, images with equal dictionaries are told apart by
+    /// where those are in the file.
+    pub(crate) fn decoded_key(&self) -> Option<u128> {
+        (self.transfer_function.is_none() && self.default_space.is_none() && self.plate.is_none())
+            .then(|| {
+                let dict = self.stream.dict().data();
+                crate::util::hash128(&(self.cache_key(), dict.as_ptr() as usize, dict.len(), self.is_mask, self.interpolate))
+            })
+    }
+
+    /// Craft patch: whether a decode reads its target size (see `decode_key`).
+    pub(crate) fn decode_depends_on_size(&self) -> bool {
+        self.decode_reads_target() || self.has_larger_mask()
+    }
+
     /// PdfCraft patch: the cache key of decoding this image (as a mask when `mask_output`) at
     /// `target_dimension`: every input of the decode (see [`DecodedImageKey`]). `None` when one
     /// of them can't be keyed cheaply (a transfer function): such a decode isn't cached.

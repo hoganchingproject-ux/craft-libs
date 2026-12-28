@@ -59,7 +59,11 @@ use vello_cpu::color::palette::css::TRANSPARENT;
 use vello_cpu::color::palette::css::WHITE;
 use vello_cpu::{Level, Pixmap, RenderMode};
 
+mod recording;
 mod renderer;
+mod trim;
+
+pub use recording::{Layer, NotRecorded, PageRecording, record_layer, record_layer_on, record_page};
 /// PdfCraft patch: exported for its regression test.
 pub use renderer::{image_resampling_size, tiling_cell_pixels, tiling_cell_scale, usable_cell_scale};
 /// PdfCraft patch: exported for its regression test.
@@ -167,6 +171,10 @@ pub struct RenderSettings {
     /// past it are left out, with `InterpreterWarning::ContentTruncated`. `None` keeps as many
     /// as a strip's index reaches (2^31).
     pub max_coverage: Option<usize>,
+    /// Craft patch: extra threads that turn the page's paths into pixels. They start only once a
+    /// page has many paths, and the output is the same with any number. 0 (the default), or a
+    /// build without the `multithreading` feature, renders on the calling thread alone.
+    pub threads: u16,
 }
 
 impl Default for RenderSettings {
@@ -181,6 +189,7 @@ impl Default for RenderSettings {
             y_offset: 0.0,
             color_replacement: None,
             max_coverage: None,
+            threads: 0,
         }
     }
 }
@@ -230,11 +239,6 @@ pub fn render_into<'a>(
     render_settings: &RenderSettings,
     buffer: &mut [u8],
 ) {
-    let (x_scale, y_scale) = (render_settings.x_scale, render_settings.y_scale);
-    let initial_transform = Affine::translate((-render_settings.x_offset as f64, -render_settings.y_offset as f64))
-        * Affine::scale_non_uniform(x_scale as f64, y_scale as f64)
-        * page.initial_transform(true).to_kurbo();
-
     let (pix_width, pix_height) = render_size(page, render_settings);
     let expected = (pix_width as usize)
         .checked_mul(pix_height as usize)
@@ -242,87 +246,248 @@ pub fn render_into<'a>(
     if expected != Some(buffer.len()) {
         return;
     }
-    let mut state = Context::new(
-        initial_transform,
-        Rect::new(0.0, 0.0, pix_width as f64, pix_height as f64),
-        &cache.interpreter_cache,
-        page.xref(),
-        interpreter_settings.clone(),
-    );
-
-    let vc_settings = vello_cpu::RenderSettings {
-        level: Level::new(),
-        num_threads: 0,
-        render_mode: RenderMode::OptimizeSpeed,
+    // Craft patch: which paths the threads leave out of a page past its coverage depends on how
+    // they ran, so such a page is drawn again without them. It then has the output, and gives the
+    // warning, it always had.
+    let threads = if cfg!(feature = "multithreading") { render_settings.threads } else { 0 };
+    let scene = Scene::new(page, interpreter_settings, render_settings);
+    let content = &mut |device: &mut Renderer| {
+        let mut state = Context::new(
+            scene.initial_transform(render_settings),
+            Rect::new(0.0, 0.0, pix_width as f64, pix_height as f64),
+            &cache.interpreter_cache,
+            page.xref(),
+            interpreter_settings.clone(),
+        );
+        interpret_page(page, &mut state, device);
     };
-
-    let mut device = Renderer::new(
-        pix_width,
-        pix_height,
-        vc_settings,
-        cache,
-        render_settings.color_replacement,
-        interpreter_settings.preview,
-    );
-
-    if let Some(max) = render_settings.max_coverage {
-        device.ctx.set_max_coverage(max);
+    if threads > 0 && scene.draw(render_settings, (pix_width, pix_height), cache, threads, buffer, content, &|| false) {
+        return;
     }
-
-    // PdfCraft patch (18): the page renders as one transparency group (the page group). Its
-    // objects composite with an initially transparent backdrop, and the group is then put on
-    // the paper (ISO 32000-2, page group), so a blend mode only blends where something was
-    // drawn: a /BM /Screen fill over an empty part of the page keeps its color (#2970).
-    // Under reading colors the background is painted *inside* the group instead, as its
-    // initial backdrop, so a Multiply highlight blends with the dark background: outside it,
-    // the highlight kept its own flat color and the words under it vanished into the band
-    // (#1548). Reading colors replace the page's colors anyway; for document colors the
-    // background stays outside, or every separable mode but Normal, Multiply, Darken and
-    // HardLight would blend with the white paper. Craft patch: a plate render keeps the
-    // background inside as well, so blend modes on a separation's film blend with the paper.
-    let backdrop_inside =
-        render_settings.color_replacement.is_some() || interpreter_settings.plate.is_some();
-    if backdrop_inside {
-        device.push_transparency_group(1.0, None, BlendMode::Normal);
-    }
-
-    device.ctx.set_paint(render_settings.bg_color);
-    device
-        .ctx
-        .fill_rect(&Rect::new(0.0, 0.0, pix_width as f64, pix_height as f64));
-    let mut clip_path = page.intersected_crop_box().to_kurbo().to_path(0.1);
-    clip_path.apply_affine(initial_transform);
-    device.push_clip_path(&ClipPath {
-        path: clip_path,
-        fill: FillRule::NonZero,
-    });
-    if !backdrop_inside {
-        device.push_transparency_group(1.0, None, BlendMode::Normal);
-    }
-
-    interpret_page(page, &mut state, &mut device);
     // PdfCraft patch (31): what the rasterizer left out once its coverage was full (a page that
     // paints the same content millions of times over) is content left out, said as such.
-    if device.ctx.coverage_full() {
+    if !scene.draw(render_settings, (pix_width, pix_height), cache, 0, buffer, content, &|| false) {
         (interpreter_settings.warning_sink)(hayro_interpret::InterpreterWarning::ContentTruncated);
     }
+}
 
-    if !backdrop_inside {
-        device.pop_transparency_group();
+/// Craft patch: [`render_into`] from what [`record_page`] kept of `page`, with the settings it was
+/// recorded with, instead of from its content. `threads` more threads each draw strips of it. Once
+/// `stop` says so it ends early, and `buffer` holds nothing of use.
+pub fn render_recording_into(
+    page: &Page<'_>,
+    recording: &PageRecording,
+    part: &Part,
+    stop: &(dyn Fn() -> bool + Sync),
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    buffer: &mut [u8],
+) {
+    let (width, height) = render_size(page, render_settings);
+    let row = usize::from(width) * 4;
+    if row == 0 || height == 0 || row.checked_mul(usize::from(height)) != Some(buffer.len()) {
+        return;
     }
-    device.pop_clip_path();
-    if backdrop_inside {
-        device.pop_transparency_group();
+    let mut scene = Scene::new(page, interpreter_settings, render_settings);
+    scene.content_alone = matches!(part, Part::Content);
+    let workers = usize::from(render_settings.threads) + 1;
+    // More strips than workers, so that one dense strip doesn't leave the others waiting. Whole
+    // rows of the rasterizer's tiles, so that a strip boundary falls between them. No strip is
+    // high, as what the rasterizer holds until it is done with one grows with what is in it.
+    let rows = usize::from(height).div_ceil(if workers == 1 { 1 } else { workers * 4 });
+    let rows = rows.clamp(MIN_STRIP_ROWS, MAX_STRIP_ROWS).next_multiple_of(4);
+    let strips: Vec<_> = buffer.chunks_mut(row * rows).enumerate().collect();
+    let left_out = std::sync::atomic::AtomicBool::new(false);
+    let strips = std::sync::Mutex::new(strips.into_iter());
+    let work = || {
+        loop {
+            let next = strips.lock().ok().and_then(|mut strips| strips.next());
+            let Some((index, strip)) = next else { break };
+            if stop() {
+                break;
+            }
+            let size = (width, u16::try_from(strip.len() / row).unwrap_or(height));
+            let settings = RenderSettings {
+                y_offset: render_settings.y_offset + (index * rows) as f32,
+                threads: 0,
+                ..*render_settings
+            };
+            let cache = RenderCache::new();
+            let top = (index * rows) as f64;
+            if !scene.draw(&settings, size, &cache, 0, strip, &mut |device: &mut Renderer| {
+                let to_device = Affine::translate((-f64::from(settings.x_offset), -f64::from(settings.y_offset)))
+                    * Affine::scale_non_uniform(f64::from(settings.x_scale), f64::from(settings.y_scale));
+                let canvas = Some(Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1)));
+                if let Part::Over(content) = part {
+                    device.draw_pixmap(content.clone(), vello_cpu::peniko::ImageQuality::Low, Affine::translate((0.0, -top)));
+                    device.ctx.reset_transform();
+                } else {
+                    recording.content().play(device, to_device, canvas, stop);
+                }
+                if !matches!(part, Part::Content) {
+                    recording.annotations().play(device, to_device, canvas, stop);
+                }
+            }, stop) {
+                left_out.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // Without the thread this one draws its strips too.
+            drop(std::thread::Builder::new().spawn_scoped(scope, work));
+        }
+        work();
+    });
+    if left_out.into_inner() {
+        (interpreter_settings.warning_sink)(hayro_interpret::InterpreterWarning::ContentTruncated);
+    }
+}
+
+/// Craft patch: what [`render_recording_into`] draws of a page.
+pub enum Part {
+    /// All of it.
+    Whole,
+    /// Its own content, for `Over`: not yet put on the background or cut to the crop box.
+    Content,
+    /// The page as `Whole` draws it, with its content taken from what `Content` drew in the same
+    /// place, at the same scale and with the same colours. Only the annotations are drawn, so this is
+    /// quick when they alone changed.
+    Over(std::sync::Arc<Pixmap>),
+}
+
+/// Craft patch: fewest pixel rows worth a strip of their own.
+const MIN_STRIP_ROWS: usize = 32;
+/// Craft patch: most pixel rows drawn in one go.
+const MAX_STRIP_ROWS: usize = 512;
+
+/// Craft patch: what is around a page's content (background, crop box, page group), the same whether
+/// the content is read or played from a recording. It borrows nothing, so threads can share it.
+struct Scene {
+    crop_box: kurbo::BezPath,
+    page_transform: Affine,
+    preview: bool,
+    /// The background is painted inside the page group.
+    backdrop_inside: bool,
+    /// See [`Part::Content`].
+    content_alone: bool,
+}
+
+impl Scene {
+    fn new(page: &Page<'_>, interpreter_settings: &InterpreterSettings, render_settings: &RenderSettings) -> Self {
+        // PdfCraft patch (18): the page renders as one transparency group (the page group). Its
+        // objects composite with an initially transparent backdrop, and the group is then put on
+        // the paper (ISO 32000-2, page group), so a blend mode only blends where something was
+        // drawn: a /BM /Screen fill over an empty part of the page keeps its color (#2970).
+        // Under reading colors the background is painted *inside* the group instead, as its
+        // initial backdrop, so a Multiply highlight blends with the dark background: outside it,
+        // the highlight kept its own flat color and the words under it vanished into the band
+        // (#1548). Reading colors replace the page's colors anyway; for document colors the
+        // background stays outside, or every separable mode but Normal, Multiply, Darken and
+        // HardLight would blend with the white paper. Craft patch: a plate render keeps the
+        // background inside as well, so blend modes on a separation's film blend with the paper.
+        let backdrop_inside = render_settings.color_replacement.is_some() || interpreter_settings.plate.is_some();
+        Self {
+            crop_box: page.intersected_crop_box().to_kurbo().to_path(0.1),
+            page_transform: page.initial_transform(true).to_kurbo(),
+            preview: interpreter_settings.preview,
+            backdrop_inside,
+            content_alone: false,
+        }
     }
 
-    let mut resources = vello_cpu::Resources::default();
-    device.ctx.render_to_buffer(
-        &mut resources,
-        buffer,
-        pix_width,
-        pix_height,
-        vc_settings.render_mode,
-    );
+    fn initial_transform(&self, render_settings: &RenderSettings) -> Affine {
+        Affine::translate((-render_settings.x_offset as f64, -render_settings.y_offset as f64))
+            * Affine::scale_non_uniform(render_settings.x_scale as f64, render_settings.y_scale as f64)
+            * self.page_transform
+    }
+
+    /// Draw the scene with what `content` paints. `false` when the rasterizer's coverage was full
+    /// and paths were left out; with `threads`, `buffer` is then untouched.
+    fn draw(
+        &self,
+        render_settings: &RenderSettings,
+        (pix_width, pix_height): (u16, u16),
+        cache: &RenderCache<'_>,
+        threads: u16,
+        buffer: &mut [u8],
+        content: &mut dyn FnMut(&mut Renderer),
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
+        let vc_settings = vello_cpu::RenderSettings {
+            level: Level::new(),
+            num_threads: threads,
+            render_mode: RenderMode::OptimizeSpeed,
+        };
+
+        let mut device = Renderer::new(
+            pix_width,
+            pix_height,
+            vc_settings,
+            cache,
+            render_settings.color_replacement,
+            self.preview,
+        );
+
+        if let Some(max) = render_settings.max_coverage {
+            device.ctx.set_max_coverage(max);
+        }
+
+        if self.backdrop_inside {
+            device.push_transparency_group(1.0, None, BlendMode::Normal);
+        }
+
+        if self.backdrop_inside || !self.content_alone {
+            device.ctx.set_paint(render_settings.bg_color);
+            device
+                .ctx
+                .fill_rect(&Rect::new(0.0, 0.0, pix_width as f64, pix_height as f64));
+        }
+        let clip_path = if self.content_alone {
+            // Everything: the crop box's edge would otherwise be cut twice.
+            Rect::new(-1.0, -1.0, pix_width as f64 + 1.0, pix_height as f64 + 1.0).to_path(0.1)
+        } else {
+            let mut path = self.crop_box.clone();
+            path.apply_affine(self.initial_transform(render_settings));
+            path
+        };
+        device.push_clip_path(&ClipPath {
+            path: clip_path,
+            fill: FillRule::NonZero,
+        });
+        if !self.backdrop_inside {
+            device.push_transparency_group(1.0, None, BlendMode::Normal);
+        }
+
+        content(&mut device);
+        if stop() {
+            // Nothing wants the pixels, and what was drawn may have left groups open.
+            return true;
+        }
+
+        if !self.backdrop_inside {
+            device.pop_transparency_group();
+        }
+        device.pop_clip_path();
+        if self.backdrop_inside {
+            device.pop_transparency_group();
+        }
+
+        device.ctx.flush();
+        let complete = !device.ctx.coverage_full();
+        if threads > 0 && !complete {
+            return false;
+        }
+        let mut resources = vello_cpu::Resources::default();
+        device.ctx.render_to_buffer(
+            &mut resources,
+            buffer,
+            pix_width,
+            pix_height,
+            vc_settings.render_mode,
+        );
+        complete
+    }
 }
 
 // Just a convenience method for testing.

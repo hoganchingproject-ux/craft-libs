@@ -13636,9 +13636,13 @@ name = "vello_cpu"
 version = "0.0.8"
 dependencies = [
  "bytemuck",
+ "crossbeam-channel",
  "glifo 0.1.1",
  "hashbrown 0.17.1",
+ "ordered-channel",
  "png 0.18.1",
+ "rayon",
+ "thread_local",
  "vello_common 0.0.8",
 ]
 

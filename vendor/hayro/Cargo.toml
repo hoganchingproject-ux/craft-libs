@@ -35,6 +35,8 @@ default = [
 embed-cmaps = ["hayro-interpret/embed-cmaps"]
 embed-fonts = ["hayro-interpret/embed-fonts"]
 logging = ["hayro-interpret/logging"]
+# Craft patch: `RenderSettings::threads`.
+multithreading = ["vello_cpu/multithreading"]
 
 [lib]
 name = "hayro"

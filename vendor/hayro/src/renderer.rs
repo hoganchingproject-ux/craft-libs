@@ -1,4 +1,4 @@
-use crate::{ColorReplacement, RenderCache, derive_settings};
+use crate::{ColorReplacement, RenderCache, derive_settings, trim};
 use hayro_interpret::color::Color;
 use hayro_interpret::encode::EncodedShadingPattern;
 use hayro_interpret::font::Glyph;
@@ -619,7 +619,7 @@ fn control_polygon_length(path: &BezPath) -> (f64, usize) {
 /// outline. vello expands strokes to a tolerance of at most 0.25 user units (`TOL / max(|a|, |d|,
 /// 1)` in vello_common's `flatten::stroke`), and kurbo approximates round joins and caps to 1e-3.
 /// Fills are flattened into chords, which stay inside the outline's bounds.
-const DRAW_SLACK: f64 = 0.5;
+pub(crate) const DRAW_SLACK: f64 = 0.5;
 
 /// PdfCraft patch: previews skip images below this target area in device pixels: redrawing
 /// them at full detail costs a decode and a resample each for pixels nobody can see.
@@ -738,6 +738,16 @@ fn may_paint_canvas(
         .transform_rect_bbox(points.inflate(grow, grow))
         .inflate(2.0, 2.0);
     paints_canvas(device, width, height)
+}
+
+/// PdfCraft patch: where, in the space `transform` is from, a path may be whose stroke reaches a
+/// `width` × `height` canvas, `reach` away from it. Not finite when that can't be told.
+pub(crate) fn canvas_reach(transform: Affine, reach: f64, width: u16, height: u16) -> Rect {
+    let grow = reach + DRAW_SLACK;
+    transform
+        .inverse()
+        .transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(width), f64::from(height)).inflate(4.0, 4.0))
+        .inflate(grow, grow)
 }
 
 /// PdfCraft patch: whether a `rect` drawn with `transform` can paint a pixel of a `width` ×
@@ -1643,6 +1653,193 @@ impl Renderer {
         self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
     }
 
+    /// The size an image of `size` samples is drawn at, once the canvas is set up to draw it; `None`
+    /// when it isn't to be drawn.
+    fn image_paint_size(&mut self, size: (u32, u32), transform: Affine) -> Option<(u32, u32)> {
+        // PdfCraft patch (27): an image's pixels are converted to RGB before they reach the
+        // device, so an ink pass has no tints for them; the group is drawn as before.
+        if self.ink.pass.is_some() {
+            self.ink.unsupported = true;
+            return None;
+        }
+        // PdfCraft patch (22): an erase pass paints nothing; an unmasked image's rectangle was
+        // cleared by `knockout_shape`, and a masked image's shape is left alone.
+        if self.erasing {
+            return None;
+        }
+        let target = self.image_draw_size(size.0, size.1, transform)?;
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+        Some(target)
+    }
+
+    fn draw_raster(&mut self, image: ImageData, alpha: Option<LumaData>, transform: Affine) {
+        let (sx, sy) = image.scale_factors();
+        self.ctx.set_transform(transform * Affine::scale_non_uniform(sx as f64, sy as f64));
+        self.draw_image(image, alpha);
+    }
+
+    fn draw_stencil(&mut self, stencil: LumaData, paint: &Paint<'_>, mut transform: Affine) {
+        transform *= Affine::scale_non_uniform(
+            stencil.scale_factors.0 as f64,
+            stencil.scale_factors.1 as f64,
+        );
+
+        // PdfCraft patch: a stencil mask is line art in disguise, so its solid
+        // paint goes through the reading-colours mapping (line-art gate) like
+        // every other solid fill; baked in raw, its ink would stay at its
+        // original colour and vanish into a mapped background.
+        let paint = &self.replaced(paint, false);
+        match paint {
+            Paint::Color(c) => {
+                let color = c.to_rgba().to_rgba8();
+                let (rgb_bytes, alpha) = (
+                    stencil
+                        .data
+                        .iter()
+                        .flat_map(|_| [color[0], color[1], color[2]])
+                        .collect::<Vec<u8>>(),
+                    color[3],
+                );
+
+                let blend_mode = self.ctx.blend_mode();
+                let push_layer =
+                    alpha != 255 || blend_mode != peniko::BlendMode::default();
+                self.ctx.set_transform(transform);
+                if push_layer {
+                    self.ctx.push_layer(
+                        None,
+                        Some(blend_mode),
+                        Some(alpha as f32 / 255.0),
+                        None,
+                        None,
+                    );
+                }
+                let old_rule = *self.ctx.fill_rule();
+                self.ctx.set_fill_rule(Fill::NonZero);
+
+                let rgb_data = ImageData::Rgb(RgbData {
+                    data: rgb_bytes,
+                    width: stencil.width,
+                    height: stencil.height,
+                    interpolate: stencil.interpolate,
+                    one_bit: stencil.one_bit,
+                    scale_factors: stencil.scale_factors,
+                });
+                self.draw_image(rgb_data, Some(stencil));
+
+                if push_layer {
+                    self.ctx.pop_layer();
+                }
+
+                self.ctx.set_fill_rule(old_rule);
+            }
+            Paint::Pattern(_) => {
+                let stencil_rect = Rect::new(
+                    0.0,
+                    0.0,
+                    stencil.width as f64,
+                    stencil.height as f64,
+                );
+                let Some(len) = source_byte_len(
+                    stencil.width,
+                    stencil.height,
+                    3,
+                    MAX_IMAGE_PIXELS,
+                ) else {
+                    log::warn!(
+                        "Stencil mask dimensions exceeded the buffer limit; image skipped"
+                    );
+                    return;
+                };
+                let Some(mut white) = image_buffer(len) else {
+                    log::warn!(
+                        "Stencil mask buffer could not be allocated; image skipped"
+                    );
+                    return;
+                };
+                white.resize(len, 255);
+                // PdfCraft patch (30): under a clip of the stencil's device
+                // rectangle, the pattern is painted into a layer of its own and
+                // cut to the stencil by a layer holding the stencil, composited
+                // with `Compose::DestIn`; a layer is only as large as the clip,
+                // so a draw costs what its rectangle covers. A luminance mask
+                // (which vello_cpu only takes at canvas size) cost a
+                // canvas-sized render, mask and composite per draw: a page of
+                // 73,047 patterned 16 × 16 stencils took minutes. The clip is
+                // padded past the rectangle so that a stencil snapped to whole
+                // device pixels lies inside it; the cut clears the padding.
+                let device_rect = (transform * stencil_rect.to_path(0.1))
+                    .bounding_box()
+                    .inflate(2.0, 2.0);
+                if ![device_rect.x0, device_rect.y0, device_rect.x1, device_rect.y1]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    log::warn!("Stencil mask has an invalid transform; image skipped");
+                    return;
+                }
+                let layer_clip = device_rect.to_path(0.1);
+                let blend_mode = self.ctx.blend_mode();
+                self.ctx.set_transform(Affine::IDENTITY);
+                self.ctx.push_clip_layer(&layer_clip);
+                // Unclipped, so isolated: a layer with only a clip draws
+                // straight into what is under it, which the cut would clear.
+                self.ctx.push_layer(None, Some(blend_mode), None, None, None);
+                self.ctx.set_transform(transform);
+
+                // PdfCraft patch: a stencil mask is painted with the fill
+                // (non-stroking) paint; `true` drew an uncoloured tiling pattern
+                // in its stroke colour (black by default) (#2975).
+                if let PaintSetup::Clip(clip_path) =
+                    self.set_paint(paint, &stencil_rect.to_path(0.1), false)
+                {
+                    if let Some(clip_path) = clip_path.as_ref() {
+                        self.push_clip_path_inner(clip_path, FillRule::NonZero);
+                    }
+                    self.ctx.fill_rect(&stencil_rect);
+                    if clip_path.is_some() {
+                        self.ctx.pop_clip_path();
+                    }
+                }
+
+                // The stencil, as white ink under its own coverage, keeps the
+                // pattern where it paints and clears the rest of the clip.
+                let paint_blend = self.ctx.blend_mode();
+                self.ctx.set_blend_mode(peniko::BlendMode::default());
+                // The pattern left its own paint transform, which would place
+                // the stencil's pixels.
+                self.ctx.set_paint_transform(Affine::IDENTITY);
+                self.ctx.push_blend_layer(peniko::BlendMode::new(
+                    Mix::Normal,
+                    Compose::DestIn,
+                ));
+                self.ctx.set_transform(transform);
+                // The coverage is drawn as a stencil outside a Type 3 glyph is:
+                // a glyph's image rules (nearest shrink, padded frame) are for
+                // the glyph's own images.
+                let in_type3_glyph = std::mem::replace(&mut self.in_type3_glyph, false);
+                self.draw_image(
+                    ImageData::Rgb(RgbData {
+                        data: white,
+                        width: stencil.width,
+                        height: stencil.height,
+                        interpolate: stencil.interpolate,
+                        one_bit: stencil.one_bit,
+                        scale_factors: stencil.scale_factors,
+                    }),
+                    Some(stencil),
+                );
+                self.in_type3_glyph = in_type3_glyph;
+                self.ctx.pop_layer();
+                self.ctx.set_blend_mode(paint_blend);
+
+                self.ctx.pop_layer();
+                self.ctx.pop_layer();
+            }
+        };
+    }
+
     /// PdfCraft patch (30): the cell pixmap of tiling pattern `t`, `size` pixels drawn at
     /// `initial_transform`; a cell with a `key` is drawn once and then taken from `tiling_cells`.
     fn tiling_cell(
@@ -1699,7 +1896,7 @@ impl Renderer {
         self.ctx.set_transform(old_transform);
     }
 
-    fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
+    pub(crate) fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
         let (width, height) = (pixmap.width(), pixmap.height());
         let image = Image {
             image: ImageSource::Pixmap(pixmap),
@@ -2131,7 +2328,7 @@ impl Renderer {
         PaintSetup::Clip(clip_path)
     }
 
-    fn stroke_path(
+    pub(crate) fn stroke_path(
         &mut self,
         path: &BezPath,
         transform: Affine,
@@ -2146,19 +2343,26 @@ impl Renderer {
             return;
         }
 
+        // PdfCraft patch: see `trim`.
+        let trimmed = trim::within(
+            path,
+            canvas_reach(transform, reach, self.ctx.width(), self.ctx.height()),
+            !self.ctx.stroke().dash_pattern.is_empty(),
+        );
+
         // PdfCraft patch: apply the reading-colours mapping before painting.
         let paint = self.replaced(paint, is_text);
         let PaintSetup::Clip(clip_path) = self.set_paint(&paint, path, true) else { return };
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, FillRule::NonZero);
         }
-        self.ctx.stroke_path(path);
+        self.ctx.stroke_path(trimmed.as_ref().unwrap_or(path));
         if clip_path.is_some() {
             self.ctx.pop_clip_path();
         }
     }
 
-    fn fill_path(
+    pub(crate) fn fill_path(
         &mut self,
         path: &BezPath,
         transform: Affine,
@@ -2270,206 +2474,44 @@ impl Renderer {
 }
 
 impl<'a> Device<'a> for Renderer {
-    fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, mut transform: Affine) {
-        // PdfCraft patch (27): an image's pixels are converted to RGB before they reach the
-        // device, so an ink pass has no tints for them; the group is drawn as before.
-        if self.ink.pass.is_some() {
-            self.ink.unsupported = true;
-            return;
-        }
-        // PdfCraft patch (22): an erase pass paints nothing; an unmasked image's rectangle was
-        // cleared by `knockout_shape`, and a masked image's shape is left alone.
-        if self.erasing {
-            return;
-        }
-        let Some((target_width, target_height)) =
-            self.image_draw_size(image.width(), image.height(), transform)
-        else {
+    fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, transform: Affine) {
+        let Some(target) = self.image_paint_size((image.width(), image.height()), transform) else {
             return;
         };
-        self.ctx.set_paint_transform(Affine::IDENTITY);
-        self.ctx.set_aliasing_threshold(Some(1));
-
         match image {
             hayro_interpret::Image::Stencil(s) => {
-                s.with_stencil(
-                    |stencil, paint| {
-                        transform *= Affine::scale_non_uniform(
-                            stencil.scale_factors.0 as f64,
-                            stencil.scale_factors.1 as f64,
-                        );
-
-                        // PdfCraft patch: a stencil mask is line art in disguise, so its solid
-                        // paint goes through the reading-colours mapping (line-art gate) like
-                        // every other solid fill; baked in raw, its ink would stay at its
-                        // original colour and vanish into a mapped background.
-                        let paint = &self.replaced(paint, false);
-                        match paint {
-                            Paint::Color(c) => {
-                                let color = c.to_rgba().to_rgba8();
-                                let (rgb_bytes, alpha) = (
-                                    stencil
-                                        .data
-                                        .iter()
-                                        .flat_map(|_| [color[0], color[1], color[2]])
-                                        .collect::<Vec<u8>>(),
-                                    color[3],
-                                );
-
-                                let blend_mode = self.ctx.blend_mode();
-                                let push_layer =
-                                    alpha != 255 || blend_mode != peniko::BlendMode::default();
-                                self.ctx.set_transform(transform);
-                                if push_layer {
-                                    self.ctx.push_layer(
-                                        None,
-                                        Some(blend_mode),
-                                        Some(alpha as f32 / 255.0),
-                                        None,
-                                        None,
-                                    );
-                                }
-                                let old_rule = *self.ctx.fill_rule();
-                                self.ctx.set_fill_rule(Fill::NonZero);
-
-                                let rgb_data = ImageData::Rgb(RgbData {
-                                    data: rgb_bytes,
-                                    width: stencil.width,
-                                    height: stencil.height,
-                                    interpolate: stencil.interpolate,
-                                    one_bit: stencil.one_bit,
-                                    scale_factors: stencil.scale_factors,
-                                });
-                                self.draw_image(rgb_data, Some(stencil));
-
-                                if push_layer {
-                                    self.ctx.pop_layer();
-                                }
-
-                                self.ctx.set_fill_rule(old_rule);
-                            }
-                            Paint::Pattern(_) => {
-                                let stencil_rect = Rect::new(
-                                    0.0,
-                                    0.0,
-                                    stencil.width as f64,
-                                    stencil.height as f64,
-                                );
-                                let Some(len) = source_byte_len(
-                                    stencil.width,
-                                    stencil.height,
-                                    3,
-                                    MAX_IMAGE_PIXELS,
-                                ) else {
-                                    log::warn!(
-                                        "Stencil mask dimensions exceeded the buffer limit; image skipped"
-                                    );
-                                    return;
-                                };
-                                let Some(mut white) = image_buffer(len) else {
-                                    log::warn!(
-                                        "Stencil mask buffer could not be allocated; image skipped"
-                                    );
-                                    return;
-                                };
-                                white.resize(len, 255);
-                                // PdfCraft patch (30): under a clip of the stencil's device
-                                // rectangle, the pattern is painted into a layer of its own and
-                                // cut to the stencil by a layer holding the stencil, composited
-                                // with `Compose::DestIn`; a layer is only as large as the clip,
-                                // so a draw costs what its rectangle covers. A luminance mask
-                                // (which vello_cpu only takes at canvas size) cost a
-                                // canvas-sized render, mask and composite per draw: a page of
-                                // 73,047 patterned 16 × 16 stencils took minutes. The clip is
-                                // padded past the rectangle so that a stencil snapped to whole
-                                // device pixels lies inside it; the cut clears the padding.
-                                let device_rect = (transform * stencil_rect.to_path(0.1))
-                                    .bounding_box()
-                                    .inflate(2.0, 2.0);
-                                if ![device_rect.x0, device_rect.y0, device_rect.x1, device_rect.y1]
-                                    .iter()
-                                    .all(|v| v.is_finite())
-                                {
-                                    log::warn!("Stencil mask has an invalid transform; image skipped");
-                                    return;
-                                }
-                                let layer_clip = device_rect.to_path(0.1);
-                                let blend_mode = self.ctx.blend_mode();
-                                self.ctx.set_transform(Affine::IDENTITY);
-                                self.ctx.push_clip_layer(&layer_clip);
-                                // Unclipped, so isolated: a layer with only a clip draws
-                                // straight into what is under it, which the cut would clear.
-                                self.ctx.push_layer(None, Some(blend_mode), None, None, None);
-                                self.ctx.set_transform(transform);
-
-                                // PdfCraft patch: a stencil mask is painted with the fill
-                                // (non-stroking) paint; `true` drew an uncoloured tiling pattern
-                                // in its stroke colour (black by default) (#2975).
-                                if let PaintSetup::Clip(clip_path) =
-                                    self.set_paint(paint, &stencil_rect.to_path(0.1), false)
-                                {
-                                    if let Some(clip_path) = clip_path.as_ref() {
-                                        self.push_clip_path_inner(clip_path, FillRule::NonZero);
-                                    }
-                                    self.ctx.fill_rect(&stencil_rect);
-                                    if clip_path.is_some() {
-                                        self.ctx.pop_clip_path();
-                                    }
-                                }
-
-                                // The stencil, as white ink under its own coverage, keeps the
-                                // pattern where it paints and clears the rest of the clip.
-                                let paint_blend = self.ctx.blend_mode();
-                                self.ctx.set_blend_mode(peniko::BlendMode::default());
-                                // The pattern left its own paint transform, which would place
-                                // the stencil's pixels.
-                                self.ctx.set_paint_transform(Affine::IDENTITY);
-                                self.ctx.push_blend_layer(peniko::BlendMode::new(
-                                    Mix::Normal,
-                                    Compose::DestIn,
-                                ));
-                                self.ctx.set_transform(transform);
-                                // The coverage is drawn as a stencil outside a Type 3 glyph is:
-                                // a glyph's image rules (nearest shrink, padded frame) are for
-                                // the glyph's own images.
-                                let in_type3_glyph = std::mem::replace(&mut self.in_type3_glyph, false);
-                                self.draw_image(
-                                    ImageData::Rgb(RgbData {
-                                        data: white,
-                                        width: stencil.width,
-                                        height: stencil.height,
-                                        interpolate: stencil.interpolate,
-                                        one_bit: stencil.one_bit,
-                                        scale_factors: stencil.scale_factors,
-                                    }),
-                                    Some(stencil),
-                                );
-                                self.in_type3_glyph = in_type3_glyph;
-                                self.ctx.pop_layer();
-                                self.ctx.set_blend_mode(paint_blend);
-
-                                self.ctx.pop_layer();
-                                self.ctx.pop_layer();
-                            }
-                        };
-                    },
-                    Some((target_width, target_height)),
-                );
+                s.with_stencil(|stencil, paint| self.draw_stencil(stencil, paint, transform), Some(target));
             }
             hayro_interpret::Image::Raster(r) => {
-                r.with_rgba(
-                    |image, alpha| {
-                        let (sx, sy) = image.scale_factors();
-                        transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                        self.ctx.set_transform(transform);
-                        self.draw_image(image, alpha);
-                    },
-                    Some((target_width, target_height)),
-                );
+                r.with_rgba(|image, alpha| self.draw_raster(image, alpha, transform), Some(target));
             }
         }
-
         self.ctx.set_aliasing_threshold(None);
+    }
+
+    fn draw_decoded_image(&mut self, size: (u32, u32), image: &ImageData, alpha: Option<&LumaData>, transform: Affine) {
+        if self.image_paint_size(size, transform).is_some() {
+            self.draw_raster(image.clone(), alpha.cloned(), transform);
+            self.ctx.set_aliasing_threshold(None);
+        }
+    }
+
+    fn draw_decoded_stencil(&mut self, size: (u32, u32), stencil: &LumaData, paint: &Paint<'a>, transform: Affine) {
+        if self.image_paint_size(size, transform).is_some() {
+            self.draw_stencil(stencil.clone(), paint, transform);
+            self.ctx.set_aliasing_threshold(None);
+        }
+    }
+
+    fn draw_text_path(&mut self, path: &BezPath, transform: Affine, paint: &Paint<'a>, draw_mode: &PathDrawMode) {
+        match draw_mode {
+            PathDrawMode::Fill(rule) => self.fill_path(path, transform, paint, *rule, true),
+            PathDrawMode::Stroke(props) => self.stroke_path(path, transform, paint, props, true),
+        }
+    }
+
+    fn set_in_type3_glyph(&mut self, inside: bool) {
+        self.in_type3_glyph = inside;
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
@@ -3125,7 +3167,7 @@ fn convert_blend_mode(blend_mode: BlendMode) -> peniko::BlendMode {
 /// PdfCraft patch: how far a stroke's paint reaches past its path, in user units: half the width
 /// times the larger of the miter limit and √2 (a miter join or a square cap). A miter limit that
 /// isn't finite leaves miters unbounded, so the reach is too.
-fn stroke_reach(stroke: &kurbo::Stroke) -> f64 {
+pub(crate) fn stroke_reach(stroke: &kurbo::Stroke) -> f64 {
     let miter = stroke.miter_limit.abs();
     stroke.width / 2.0
         * if miter.is_finite() {

@@ -2,7 +2,7 @@ use crate::{BlendMode, FillRule};
 use crate::color::{ColorSpace, DefaultColorSpaces, DeviceFamily};
 use crate::context::Context;
 use crate::convert::{convert_dash_array, convert_line_cap, convert_line_join, convert_line_width};
-use crate::device::Device;
+use crate::device::{Device, Part};
 use crate::font::{Font, FontData, FontQuery, StandardFont};
 use crate::interpret::path::{
     apply_pending_clip, begin_subpath_after_close, close_path, fill_path, fill_path_impl,
@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod path;
+#[doc(hidden)]
+pub use path::fill_without_area;
 pub(crate) mod state;
 pub(crate) mod text;
 
@@ -111,6 +113,9 @@ pub struct InterpreterSettings {
     /// Note that this feature is currently not fully implemented yet, so some
     /// annotations might be missing.
     pub render_annotations: bool,
+    /// Craft patch: whether the page's own content should be rendered, and not its annotations
+    /// alone.
+    pub render_content: bool,
     /// PdfCraft patch: hide comments (markup annotations) but keep form fields (`/Widget`)
     /// and links, for the viewer's "Hide all comments".
     pub hide_comments: bool,
@@ -173,6 +178,7 @@ impl Default for InterpreterSettings {
             warning_sink: Arc::new(|_| {}),
             extended_warning_sink: Arc::new(|_| {}),
             render_annotations: true,
+            render_content: true,
             hide_comments: false,
             ocg_overrides: Arc::new(Vec::new()),
             view_auto_state: true,
@@ -243,8 +249,10 @@ pub fn interpret_page<'a>(
     let mut content = page.content_reader();
     // PdfCraft patch: the page's own contents count against its content budget too, where they
     // are decoded whole. Streamed content is only ever held a window at a time.
-    crate::context::charge_content(content.materialized_len());
-    interpret_content(&mut content, resources, context, device);
+    if context.settings.render_content {
+        crate::context::charge_content(content.materialized_len());
+        interpret_content(&mut content, resources, context, device);
+    }
 
     if context.settings.render_annotations
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
@@ -594,7 +602,7 @@ fn interpret_window<'a>(
     );
     while let Some(op) = ops.next() {
         // PdfCraft patch: stop when the caller cancelled (see `InterpreterSettings::cancelled`).
-        if context.settings.cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if device.finished() || context.settings.cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         match op {
@@ -1053,7 +1061,15 @@ fn interpret_window<'a>(
                     .decoded_cache
                     .for_render(context.settings.preview);
                 let transfer_function = context.get().graphics_state.transfer_function.clone();
-                if let Some(x_object) = resources.get_x_object(x.0).and_then(|s| {
+                let stream = resources.get_x_object(x.0);
+                // Craft patch: a form can be another reading's to do.
+                let part = match &stream {
+                    Some(s) if s.dict().get::<hayro_syntax::object::Name<'_>>(SUBTYPE).is_some_and(|t| t.as_ref() == b"Form") => {
+                        device.begin_part(s.raw_data().len())
+                    }
+                    _ => Part::Within,
+                };
+                if let Some(x_object) = stream.filter(|_| part != Part::Skipped).and_then(|s| {
                     XObject::new(
                         &s,
                         &context.settings.warning_sink,
@@ -1066,6 +1082,9 @@ fn interpret_window<'a>(
                     )
                 }) {
                     draw_xobject(&x_object, resources, context, device);
+                }
+                if part == Part::Taken {
+                    device.end_part();
                 }
             }
             TypedInstruction::InlineImage(i) => {
@@ -1238,7 +1257,8 @@ fn interpret_content<'a>(
             .settings
             .cancelled
             .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed));
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+            || device.finished();
         if !needs_more || cancelled || exhausted {
             break;
         }

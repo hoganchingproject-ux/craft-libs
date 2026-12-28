@@ -173,10 +173,109 @@ pub struct TilingPattern<'a> {
     pub y_step: f32,
     /// A transformation to apply prior to rendering.
     pub matrix: Affine,
-    stream: Stream<'a>,
     is_color: bool,
     pub(crate) stroke_paint: Color,
     pub(crate) non_stroking_paint: Color,
+    cell: Cell<'a>,
+}
+
+/// Craft patch: where a tiling pattern's cell comes from.
+#[derive(Clone)]
+enum Cell<'a> {
+    Content(Box<CellContent<'a>>),
+    Recorded(Arc<dyn RecordedCell>),
+}
+
+/// Craft patch: a tiling pattern's cell that a device kept, as painted in pattern space.
+pub trait RecordedCell: Send + Sync {
+    /// Paint the cell, its clip to the pattern's bounding box included, under `initial_transform`.
+    fn play<'a>(&self, device: &mut dyn Device<'a>, initial_transform: Affine);
+    /// The cell as its own type, for the device that made it.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Craft patch: a tiling pattern without its content, for a device that keeps the cell itself.
+#[derive(Clone)]
+pub struct RecordedTiling {
+    cache_key: u128,
+    instance: u64,
+    bbox: Rect,
+    x_step: f32,
+    y_step: f32,
+    matrix: Affine,
+    is_color: bool,
+    cell: Arc<dyn RecordedCell>,
+}
+
+/// Craft patch: what a [`RecordedTiling`] is made of besides its cell, to keep it in a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TilingParts {
+    /// The pattern's cache key.
+    pub cache_key: u128,
+    /// The pattern's bounding box.
+    pub bbox: Rect,
+    /// The distance between cells.
+    pub step: (f32, f32),
+    /// From pattern space to the page.
+    pub matrix: Affine,
+    /// Whether the cell has colours of its own.
+    pub is_color: bool,
+}
+
+impl RecordedTiling {
+    /// What it is made of, and its cell.
+    pub fn parts(&self) -> (TilingParts, &dyn RecordedCell) {
+        let step = (self.x_step, self.y_step);
+        (TilingParts { cache_key: self.cache_key, bbox: self.bbox, step, matrix: self.matrix, is_color: self.is_color }, &*self.cell)
+    }
+
+    /// The instance it is drawn as ([`TilingPattern::instance`]).
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
+    /// A tiling put together again, drawn as `instance`, or as one of its own.
+    pub fn from_parts(parts: TilingParts, cell: Arc<dyn RecordedCell>, instance: Option<u64>) -> Self {
+        let TilingParts { cache_key, bbox, step: (x_step, y_step), matrix, is_color } = parts;
+        let instance = instance.unwrap_or_else(|| NEXT_TILING_INSTANCE.fetch_add(1, Ordering::Relaxed));
+        Self { cache_key, instance, bbox, x_step, y_step, matrix, is_color, cell }
+    }
+
+    /// The pattern as painted under a further `transform`.
+    pub fn pattern<'a>(&self, transform: Affine) -> Pattern<'a> {
+        // The cell has the pattern's colours in it.
+        let unused = Color::from_rgba(crate::color::AlphaColor::from_rgba8(0, 0, 0, 255));
+        Pattern::Tiling(Box::new(TilingPattern {
+            cache_key: self.cache_key,
+            instance: self.instance,
+            bbox: self.bbox,
+            x_step: self.x_step,
+            y_step: self.y_step,
+            matrix: transform * self.matrix,
+            is_color: self.is_color,
+            stroke_paint: unused.clone(),
+            non_stroking_paint: unused,
+            cell: Cell::Recorded(self.cell.clone()),
+        }))
+    }
+}
+
+impl ShadingPattern {
+    /// Craft patch: the pattern as painted under a further `transform`.
+    pub fn transformed(&self, transform: Affine) -> Self {
+        let mut pattern = self.clone();
+        pattern.matrix = transform * pattern.matrix;
+        if pattern.shading.clip_path.is_some() {
+            let shading = Arc::make_mut(&mut pattern.shading);
+            shading.clip_path = shading.clip_path.take().map(|clip| transform * clip);
+        }
+        pattern
+    }
+}
+
+#[derive(Clone)]
+struct CellContent<'a> {
+    stream: Stream<'a>,
     pub(crate) parent_resources: Resources<'a>,
     pub(crate) cache: InterpreterCache<'a>,
     pub(crate) settings: InterpreterSettings,
@@ -273,15 +372,17 @@ impl<'a> TilingPattern<'a> {
             y_step,
             matrix,
             is_color,
-            stream,
             stroke_paint,
             non_stroking_paint,
+            cell: Cell::Content(Box::new(CellContent {
+            stream,
             settings: ctx.settings.clone(),
             parent_resources: resources.clone(),
             cache: ctx.interpreter_cache.clone(),
             xref: ctx.xref,
             nesting_depth,
             forms_drawing: forms_drawing(),
+            })),
         })
     }
 
@@ -295,13 +396,20 @@ impl<'a> TilingPattern<'a> {
         initial_transform: Affine,
         is_stroke: bool,
     ) -> Option<()> {
-        drawing_within(&self.forms_drawing, || {
-            self.interpret_cell(device, initial_transform, is_stroke)
-        })
+        match &self.cell {
+            Cell::Content(content) => drawing_within(&content.forms_drawing, || {
+                self.interpret_cell(content, device, initial_transform, is_stroke)
+            }),
+            Cell::Recorded(cell) => {
+                cell.play(device, initial_transform);
+                Some(())
+            }
+        }
     }
 
     fn interpret_cell(
         &self,
+        content: &CellContent<'a>,
         device: &mut impl Device<'a>,
         initial_transform: Affine,
         is_stroke: bool,
@@ -309,7 +417,7 @@ impl<'a> TilingPattern<'a> {
         // PdfCraft patch: a tiling pattern can paint itself (directly, or through resources it
         // inherits when its own are missing), which recursed until the stack overflowed. Bound
         // the nesting like XObjects do, tighter because every level rasterizes a tile.
-        if self.nesting_depth > crate::context::MAX_PAINT_NESTING || !crate::context::take_nested_paint(self.nesting_depth) {
+        if content.nesting_depth > crate::context::MAX_PAINT_NESTING || !crate::context::take_nested_paint(content.nesting_depth) {
             warn!("tiling pattern nesting depth or paint budget exceeded");
             return None;
         }
@@ -320,20 +428,20 @@ impl<'a> TilingPattern<'a> {
             // Shadings cover the cell's device bounds. The caller may be a differently
             // scaled page, or a page tile with a different origin.
             initial_transform.transform_rect_bbox(self.bbox),
-            &self.cache,
-            self.xref,
-            self.settings.clone(),
+            &content.cache,
+            content.xref,
+            content.settings.clone(),
             state,
-            self.nesting_depth,
+            content.nesting_depth,
         );
 
         // PdfCraft patch: see `context::MAX_PAGE_CONTENT`.
-        let decoded = crate::context::decode_content(&self.stream)?;
+        let decoded = crate::context::decode_content(&content.stream)?;
         // Tiling patterns have their own required resource scope, even when malformed
         // input omits the dictionary. They never borrow names from their caller.
         let resources = Resources::from_scope(
-            Some(self.stream.dict().get(RESOURCES).unwrap_or_default()),
-            self.parent_resources.clone(),
+            Some(content.stream.dict().get(RESOURCES).unwrap_or_default()),
+            content.parent_resources.clone(),
         );
         let iter = TypedIter::new(decoded.as_ref());
 
@@ -371,6 +479,26 @@ impl TilingPattern<'_> {
     /// colour and opacity of the paint, which copies can change.
     pub fn instance(&self) -> u64 {
         self.instance
+    }
+
+    /// Craft patch: the pattern with its cell kept as `cell`.
+    pub fn record(&self, cell: Arc<dyn RecordedCell>) -> RecordedTiling {
+        RecordedTiling {
+            cache_key: self.cache_key,
+            instance: self.instance,
+            bbox: self.bbox,
+            x_step: self.x_step,
+            y_step: self.y_step,
+            matrix: self.matrix,
+            is_color: self.is_color,
+            cell,
+        }
+    }
+
+    /// Craft patch: the colour an uncoloured pattern's cell is drawn in.
+    pub fn cell_colour(&self, is_stroke: bool) -> Option<[u8; 4]> {
+        let paint = if is_stroke { &self.stroke_paint } else { &self.non_stroking_paint };
+        (!self.is_color).then(|| paint.to_rgba().to_rgba8())
     }
 
     /// Whether the pattern is coloured (`/PaintType 1`).

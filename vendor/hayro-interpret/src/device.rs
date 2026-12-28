@@ -1,9 +1,20 @@
 use crate::cmyk_group::CmykGroup;
 use crate::font::Glyph;
 use crate::soft_mask::SoftMask;
-use crate::{BlendMode, ClipPath, Image};
+use crate::{BlendMode, ClipPath, Image, ImageData, LumaData};
 use crate::{GlyphDrawMode, Paint, PathDrawMode};
 use kurbo::{Affine, BezPath, Rect, Shape};
+
+/// Craft patch: who reads a form ([`Device::begin_part`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// This reading, as any other content.
+    Within,
+    /// This reading, as a part of its own.
+    Taken,
+    /// Another reading of the page.
+    Skipped,
+}
 
 /// A trait for a device that can be used to process PDF drawing instructions.
 pub trait Device<'a> {
@@ -137,6 +148,39 @@ pub trait Device<'a> {
     /// (`mode`, 0 or 1; ISO 32000-2 §8.6.7). Called where `set_blend_mode` is called for a
     /// paint.
     fn set_overprint(&mut self, _fill: bool, _stroke: bool, _mode: u8) {}
+    /// Craft patch: whether the device needs nothing more, so interpretation can stop before the
+    /// next content operator.
+    fn finished(&self) -> bool {
+        false
+    }
+    /// Craft patch: a form whose content is `stored` bytes in the file is about to be read. A device whose
+    /// work is shared out among several readings of the page answers which of them takes it;
+    /// [`end_part`](Self::end_part) follows a form taken.
+    fn begin_part(&mut self, _stored: usize) -> Part {
+        Part::Within
+    }
+    /// Craft patch: the form taken at [`begin_part`](Self::begin_part) was read.
+    fn end_part(&mut self) {}
+    /// Craft patch: `path` is about to be filled and encloses no area, so it marks whole device
+    /// pixels, which depend on `transform`'s scale (see [`fill_without_area`](crate::fill_without_area)).
+    /// A device that keeps drawings for other scales takes it and returns `true`; on `false` (the
+    /// default) the marked pixels are drawn as a path.
+    fn fill_without_area(&mut self, _path: &BezPath, _transform: Affine, _paint: &Paint<'a>) -> bool {
+        false
+    }
+    /// Craft patch: the next clip is such pixels, so it holds for the current scale alone.
+    fn clip_without_area(&mut self) {}
+    /// Craft patch: draw a glyph's outline, from a device that kept it as a path.
+    fn draw_text_path(&mut self, path: &BezPath, transform: Affine, paint: &Paint<'a>, draw_mode: &PathDrawMode) {
+        self.draw_path(path, transform, paint, draw_mode);
+    }
+    /// Craft patch: what follows is, or no longer is, the content of a Type 3 glyph, from a device
+    /// that kept it.
+    fn set_in_type3_glyph(&mut self, _inside: bool) {}
+    /// Craft patch: draw an image of `size` samples that a device kept decoded.
+    fn draw_decoded_image(&mut self, _size: (u32, u32), _image: &ImageData, _alpha: Option<&LumaData>, _transform: Affine) {}
+    /// Craft patch: draw a stencil mask of `size` samples that a device kept decoded.
+    fn draw_decoded_stencil(&mut self, _size: (u32, u32), _stencil: &LumaData, _paint: &Paint<'a>, _transform: Affine) {}
     /// Craft patch (flatten): the transparency group just pushed is isolated (`/I true`), until
     /// the matching `pop_transparency_group`.
     fn set_isolated(&mut self) {}

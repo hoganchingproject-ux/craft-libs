@@ -100,7 +100,10 @@ pub(crate) fn apply_pending_clip<'a>(context: &mut Context<'a>, device: &mut imp
         // (see `degenerate_fill_area`), as ISO 32000-2 §10.7.4 says of clipping: "the clipping
         // region consists of the set of pixels that would be included by a fill operation".
         match degenerate_fill_area(context.path(), ctm) {
-            Some(area) => context.push_clip_path(area, FillRule::NonZero, device),
+            Some(area) => {
+                device.clip_without_area();
+                context.push_clip_path(area, FillRule::NonZero, device);
+            }
             None => {
                 let clip_path = ctm * context.path().clone();
                 context.push_clip_path(clip_path, rule, device);
@@ -274,11 +277,9 @@ pub(crate) fn fill_path_impl<'a>(
         // PdfCraft patch (65): see `degenerate_fill_area`. Painted with the non-zero rule: the
         // area is one simple shape, whatever rule the path was filled with.
         if let Some(area) = degenerate_fill_area(path, base_transform) {
-            let draw_mode = PathDrawMode::Fill(FillRule::NonZero);
-            if let Some(rect) = path_as_rect(&area) {
-                device.draw_rect(&rect, Affine::IDENTITY, &paint, &draw_mode);
-            } else {
-                device.draw_path(&area, Affine::IDENTITY, &paint, &draw_mode);
+            // Craft patch: a device may keep the path for other scales instead.
+            if !device.fill_without_area(path, base_transform, &paint) {
+                draw_area(&area, &paint, device);
             }
             return;
         }
@@ -537,4 +538,21 @@ fn plate_paint<'a>(
     pattern.set_alpha(data.alpha);
     pattern.pre_concat_transform(context.root_transform());
     Paint::Pattern(Box::new(pattern))
+}
+
+/// Craft patch: draw the device pixels that filling `path`, which encloses no area, marks under
+/// `transform` (see `Device::fill_without_area`).
+pub fn fill_without_area<'a, D: Device<'a> + ?Sized>(path: &BezPath, transform: Affine, paint: &Paint<'a>, device: &mut D) {
+    if let Some(area) = degenerate_fill_area(path, transform) {
+        draw_area(&area, paint, device);
+    }
+}
+
+fn draw_area<'a, D: Device<'a> + ?Sized>(area: &BezPath, paint: &Paint<'a>, device: &mut D) {
+    let draw_mode = PathDrawMode::Fill(FillRule::NonZero);
+    if let Some(rect) = path_as_rect(area) {
+        device.draw_rect(&rect, Affine::IDENTITY, paint, &draw_mode);
+    } else {
+        device.draw_path(area, Affine::IDENTITY, paint, &draw_mode);
+    }
 }

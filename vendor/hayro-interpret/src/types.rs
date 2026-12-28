@@ -59,6 +59,23 @@ impl<'a, 'b> StencilImage<'a, 'b> {
     }
 }
 
+impl<'a> StencilImage<'a, '_> {
+    /// Craft patch: what the stencil is painted with.
+    pub fn paint(&self) -> &Paint<'a> {
+        &self.paint
+    }
+
+    /// Craft patch: whether the decoded stencil depends on the size it is drawn at.
+    pub fn decode_depends_on_size(&self) -> bool {
+        self.image_xobject.decode_depends_on_size()
+    }
+
+    /// Craft patch: equal for draws of the same image that decode to the same samples.
+    pub fn decoded_key(&self) -> Option<u128> {
+        self.image_xobject.decoded_key()
+    }
+}
+
 impl CacheKey for StencilImage<'_, '_> {
     fn cache_key(&self) -> u128 {
         self.image_xobject.cache_key()
@@ -146,6 +163,18 @@ pub struct InkImage {
     pub alpha: Option<LumaData>,
     /// As [`RgbData::scale_factors`].
     pub scale_factors: (f32, f32),
+}
+
+impl RasterImage<'_> {
+    /// Craft patch: whether the decoded image, or its mask, depends on the size it is drawn at.
+    pub fn decode_depends_on_size(&self) -> bool {
+        self.0.decode_depends_on_size()
+    }
+
+    /// Craft patch: equal for draws of the same image that decode to the same samples.
+    pub fn decoded_key(&self) -> Option<u128> {
+        self.0.decoded_key()
+    }
 }
 
 impl CacheKey for RasterImage<'_> {
